@@ -1,0 +1,12 @@
+{
+  "name": "gun-game-lan",
+  "version": "1.0.0",
+  "private": true,
+  "description": "局域网双人俯视角枪战",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "ws": "^8.18.3"
+  }
+}
