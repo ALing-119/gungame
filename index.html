@@ -726,6 +726,11 @@ const mouse = { x: W/2, y: H/2, down: false };
 // 上帝视角的渲染逻辑完全保持原样，只有切到 fps 时才启用 WebGL 3D 画面。
 let viewMode = 'topdown';
 
+// 是否正在战斗（单机或联机），统一给第一人称提示等逻辑判断用
+function inBattleNow() {
+  return state === State.PLAYING || (window.pvpInGame && window.pvpInGame());
+}
+
 // 初始化 3D 渲染器；浏览器不支持 WebGL 时自动留在上帝视角。
 if (window.FPS3D) {
   FPS3D.init();
@@ -859,8 +864,9 @@ window.addEventListener('keydown', e => {
     if (handled) e.preventDefault();
     return;
   }
-  // V键切换视角
-  if (key === 'v' && !e.repeat && state === State.PLAYING) {
+  // V键切换视角（联机和单机战斗中都能切）
+  const inBattle = state === State.PLAYING || (window.pvpInGame && window.pvpInGame());
+  if (key === 'v' && !e.repeat && inBattle) {
     setViewMode(viewMode === 'topdown' ? 'fps' : 'topdown');
     e.preventDefault();
     return;
@@ -1646,7 +1652,7 @@ function renderFPS(dt) {
     muzzle: muzzleFlashT,
     hitFlash: hitFlashT,
     hpEntities: zs,
-    showHint: state === State.PLAYING && !FPS3D.isLocked(),
+    showHint: inBattleNow() && !FPS3D.isLocked(),
   });
 
   // 浮动消息（屏幕坐标）

@@ -594,6 +594,9 @@
       });
     }
 
+    // 第一人称开一枪就给视角一个后坐，手感和单机一致
+    if (lastAmmoInMag >= 0 && me.ammoInMag < lastAmmoInMag) FPS3D.addRecoil(me.weapon === 'cannon' ? 0.07 : 0.012);
+
     F.render({
       x: me.x, y: me.y, yaw: aimAngle(), dt,
       walkT: fpsWalkT, moving,
