@@ -29,6 +29,10 @@
       display: block; width: 100%; height: 100%;
       cursor: crosshair;
     }
+    /* 战斗画布叠层：下面铺 WebGL 第一人称，上面盖 2D 画布画 HUD 与枪模型 */
+    #canvasStack { position: absolute; inset: 0; }
+    #canvasStack canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+    #fps3d { display: none; background: #080b10; }
 
     /* ============ HUD ============ */
     .hud {
@@ -328,7 +332,10 @@
 <body>
 <div id="wrap">
   <div id="stage">
-    <canvas id="game" width="960" height="640" tabindex="0" role="application" aria-label="枪战游戏画面"></canvas>
+    <div id="canvasStack">
+      <canvas id="fps3d"></canvas>
+      <canvas id="game" width="960" height="640" tabindex="0" role="application" aria-label="枪战游戏画面"></canvas>
+    </div>
 
     <!-- HUD -->
     <div class="hud" id="soloHud">
@@ -502,6 +509,7 @@
 </div>
 
 <script src="game-core.js"></script>
+<script src="fps3d.js"></script>
 <script>
 /* ============================================================
    末世突围 —— 2D 俯视角枪战
@@ -518,6 +526,8 @@ function resizeBattleCanvas() {
   H = Math.max(1, window.innerHeight);
   if (canvas.width !== W) canvas.width = W;
   if (canvas.height !== H) canvas.height = H;
+  // 第一人称的 WebGL 画布跟随同一尺寸
+  if (window.FPS3D) FPS3D.resize(W, H);
 }
 window.addEventListener('resize', resizeBattleCanvas);
 resizeBattleCanvas();
@@ -712,15 +722,81 @@ function generateWalls() {
 const keys = Object.create(null);
 const mouse = { x: W/2, y: H/2, down: false };
 
-// ---------- 视角模式：topdown（俯视）/ fps（第一人称） ----------
+// ---------- 视角模式：topdown（上帝俯视）/ fps（真正的第一人称 3D） ----------
+// 上帝视角的渲染逻辑完全保持原样，只有切到 fps 时才启用 WebGL 3D 画面。
 let viewMode = 'topdown';
+
+// 初始化 3D 渲染器；浏览器不支持 WebGL 时自动留在上帝视角。
+if (window.FPS3D) {
+  FPS3D.init();
+  FPS3D.resize(W, H);
+}
+
+// 进入第一人称时用当前朝向作为初始视角，联机模块可通过 fpsSeedProvider 提供角度。
+function getActiveYaw() {
+  if (window.fpsSeedProvider) {
+    const a = window.fpsSeedProvider();
+    if (typeof a === 'number' && isFinite(a)) return a;
+  }
+  return player.angle;
+}
+
+// ---------- 指针锁定：常规 FPS 的鼠标视角 ----------
+// 点击画面锁定鼠标后，鼠标移动直接转动视角，准星固定在屏幕中心。
+function requestLookLock() {
+  if (!window.FPS3D || viewMode !== 'fps') return;
+  if (document.pointerLockElement === canvas) return;
+  // 锁定前把视角对齐到当前瞄准方向，避免锁定瞬间视角跳变
+  FPS3D.setYaw(getActiveYaw());
+  try {
+    const p = canvas.requestPointerLock();
+    if (p && p.catch) p.catch(() => {});
+  } catch (_) { /* 浏览器拒绝时保持鼠标瞄准的备用方案 */ }
+}
+function exitLookLock() {
+  if (document.pointerLockElement === canvas && document.exitPointerLock) {
+    try { document.exitPointerLock(); } catch (_) { /* 忽略 */ }
+  }
+}
+
+// V 键 / 联机模块共用同一个切换入口，保证 3D 画布和鼠标锁定状态同步。
+function setViewMode(next) {
+  if (next === viewMode) return;
+  if (next === 'fps' && (!window.FPS3D || !FPS3D.available)) {
+    flashMessage('当前浏览器不支持 3D 视角', '#f85149');
+    return;
+  }
+  viewMode = next;
+  if (viewMode === 'fps') {
+    FPS3D.enter(getActiveYaw());
+    FPS3D.setActive(true);
+    requestLookLock();
+    flashMessage('视角：第一人称', '#58a6ff');
+  } else {
+    // 先切回上帝视角再释放鼠标，避免解锁事件误触发暂停。
+    exitLookLock();
+    FPS3D.setActive(false);
+    flashMessage('视角：上帝视角', '#58a6ff');
+  }
+}
 
 // 暴露给联机模块的视角切换接口
 window.toggleViewMode = function() {
-  viewMode = viewMode === 'topdown' ? 'fps' : 'topdown';
-  flashMessage('视角：' + (viewMode === 'fps' ? '第一人称' : '上帝视角'), '#58a6ff');
+  setViewMode(viewMode === 'topdown' ? 'fps' : 'topdown');
 };
 window.getViewMode = function() { return viewMode; };
+window.fpsRequestLock = requestLookLock;
+window.fpsExitLock = exitLookLock;
+
+// 鼠标锁定状态变化：意外解锁时按常规枪战逻辑打开暂停菜单。
+document.addEventListener('pointerlockchange', () => {
+  const locked = document.pointerLockElement === canvas;
+  if (window.FPS3D) FPS3D.setLocked(locked);
+  if (locked) return;
+  if (viewMode !== 'fps') return;
+  if (window.pvpHandlePointerUnlock && window.pvpHandlePointerUnlock()) return;
+  if (state === State.PLAYING) pauseSolo();
+});
 
 // ---------- 暂停菜单：显示当前模式，并提供唯一的继续战斗入口 ----------
 function showPauseOverlay(mode) {
@@ -747,6 +823,8 @@ function pauseSolo() {
   clearSoloInput();
   pauseStartedAt = performance.now();
   state = State.PAUSED;
+  // 第一人称暂停时释放鼠标锁定，避免视角继续跟着鼠标乱转
+  exitLookLock();
   showPauseOverlay('solo');
 }
 function resumeSolo() {
@@ -759,6 +837,8 @@ function resumeSolo() {
   hidePauseOverlay();
   state = State.PLAYING;
   canvas.focus({ preventScroll:true });
+  // 继续战斗时重新锁定鼠标，回到常规第一人称操作
+  if (viewMode === 'fps') requestLookLock();
 }
 function clearSoloInput() {
   for (const key of Object.keys(keys)) keys[key] = false;
@@ -781,8 +861,7 @@ window.addEventListener('keydown', e => {
   }
   // V键切换视角
   if (key === 'v' && !e.repeat && state === State.PLAYING) {
-    viewMode = viewMode === 'topdown' ? 'fps' : 'topdown';
-    flashMessage('视角：' + (viewMode === 'fps' ? '第一人称' : '上帝视角'), '#58a6ff');
+    setViewMode(viewMode === 'topdown' ? 'fps' : 'topdown');
     e.preventDefault();
     return;
   }
@@ -796,6 +875,31 @@ canvas.addEventListener('mousemove', e => {
   mouse.x = (e.clientX - r.left) * (W / r.width);
   mouse.y = (e.clientY - r.top ) * (H / r.height);
 });
+
+// ---------- 第一人称鼠标视角 ----------
+// 指针锁定后鼠标位移直接转动视角；未锁定时仍可用鼠标位置瞄准作为兜底。
+window.addEventListener('mousemove', e => {
+  if (document.pointerLockElement === canvas && viewMode === 'fps' && window.FPS3D) {
+    FPS3D.look(e.movementX || 0, e.movementY || 0);
+  }
+});
+
+// 鼠标锁定失败（例如浏览器禁用指针锁定）时的兜底：短暂放行点击，保证还能开枪
+let lockErrorAt = 0;
+document.addEventListener('pointerlockerror', () => { lockErrorAt = performance.now(); });
+
+// 第一次点击画面先锁定鼠标，不触发开枪；锁定后点击才正常射击。
+canvas.addEventListener('mousedown', e => {
+  if (viewMode !== 'fps' || !window.FPS3D) return;
+  if (document.pointerLockElement === canvas) return;
+  if (performance.now() - lockErrorAt < 2500) return;
+  const inBattle = state === State.PLAYING || (window.pvpInGame && window.pvpInGame());
+  if (!inBattle) return;
+  e.preventDefault();
+  e.stopImmediatePropagation();
+  requestLookLock();
+}, true);
+
 canvas.addEventListener('mousedown', e => { if (e.button === 0) mouse.down = true; });
 canvas.addEventListener('mouseup',   e => { if (e.button === 0) mouse.down = false; });
 canvas.addEventListener('contextmenu', e => e.preventDefault());
@@ -827,16 +931,33 @@ const player = {
     this.reloadCd = this.reloadTime;
   },
 
+  // 瞄准角度：第一人称锁定鼠标时直接用视角朝向，否则用鼠标世界坐标兜底
+  getAimAngle() {
+    if (viewMode === 'fps' && window.FPS3D && FPS3D.isLocked()) return FPS3D.getYaw();
+    return Math.atan2(camera.y + mouse.y - this.y, camera.x + mouse.x - this.x);
+  },
+
   update(dt) {
     // 每种材料独立到期；组合枪可依次降级为双材料枪、单枪或步枪。
     refreshSoloWeapon(performance.now(), true);
 
-    // 移动
+    // 瞄准：第一人称由鼠标视角决定，上帝视角仍是鼠标指向世界坐标
+    const aim = this.getAimAngle();
+    this.angle = aim;
+
+    // 移动方向：第一人称按视角方向前进/横移，上帝视角保持世界轴移动
     let dx = 0, dy = 0;
-    if (keys['w']) dy -= 1;
-    if (keys['s']) dy += 1;
-    if (keys['a']) dx -= 1;
-    if (keys['d']) dx += 1;
+    if (viewMode === 'fps') {
+      const f = (keys['w'] ? 1 : 0) - (keys['s'] ? 1 : 0);
+      const s = (keys['d'] ? 1 : 0) - (keys['a'] ? 1 : 0);
+      dx = Math.cos(aim) * f - Math.sin(aim) * s;
+      dy = Math.sin(aim) * f + Math.cos(aim) * s;
+    } else {
+      if (keys['w']) dy -= 1;
+      if (keys['s']) dy += 1;
+      if (keys['a']) dx -= 1;
+      if (keys['d']) dx += 1;
+    }
     const len = Math.hypot(dx, dy);
     if (len > 0) { dx /= len; dy /= len; }
     const sprint = keys['shift'] ? this.sprintMul : 1;
@@ -849,11 +970,6 @@ const player = {
     if (!circleHitWalls(this.x, ny, this.radiusHit)) this.y = clamp(ny, this.radiusHit, WORLD.h - this.radiusHit);
 
     if (len > 0) this.walkT += dt * 10;
-
-    // 瞄准角度：鼠标 → 世界坐标
-    const mx = camera.x + mouse.x;
-    const my = camera.y + mouse.y;
-    this.angle = Math.atan2(my - this.y, mx - this.x);
 
     // 射击
     const w = this.weaponCfg();
@@ -873,6 +989,8 @@ const player = {
           if (!this.infiniteAmmo) this.ammoInMag -= 1;
           this.cd = w.fireRate;
           muzzleFlashT = 0.06;
+          // 第一人称加入视角后坐力，手感更接近常规枪战
+          if (viewMode === 'fps' && window.FPS3D) FPS3D.addRecoil(this.weapon === 'cannon' ? 0.07 : 0.012);
           // 大炮后坐力更强
           if (this.weapon === 'cannon') { shakeT = 0.22; shakeAmp = 8; }
           else if (this.weapon === 'laser') { shakeT = 0.03; shakeAmp = 1; }
@@ -1418,8 +1536,10 @@ function loop(now) {
 
   // 根据视角模式选择渲染方式
   if (viewMode === 'fps') {
-    renderFPS();
+    renderFPS(dt);
   } else {
+    // 上帝视角渲染保持原样，同时关闭第一人称画布
+    if (window.FPS3D) FPS3D.setActive(false);
     renderTopdown();
   }
 
@@ -1467,207 +1587,70 @@ function renderTopdown() {
   }
 }
 
-// ============ 第一人称渲染：伪3D raycasting ============
-function renderFPS() {
-  // 天空与地面背景
-  const horizon = H * 0.5;
-  ctx.fillStyle = '#1a2332';
-  ctx.fillRect(0, 0, W, horizon);
-  ctx.fillStyle = '#0d1218';
-  ctx.fillRect(0, horizon, W, H - horizon);
+// ============ 第一人称渲染：真实透视 3D（WebGL，不再是伪 3D） ============
+// 业务说明：把 2D 地图交给 FPS3D 用透视投影渲染成第一人称画面，
+// 再在 2D 画布上叠加准星、枪械模型、敌人血条和提示。
+function renderFPS(dt) {
+  // 浏览器不支持 WebGL 时自动退回上帝视角，避免黑屏
+  if (!window.FPS3D || !FPS3D.available) {
+    setViewMode('topdown');
+    renderTopdown();
+    return;
+  }
+  FPS3D.setActive(true);
 
-  // 视野参数
-  const FOV = Math.PI * 0.75;  // 视野角度
-  const viewDist = 800;         // 最大可视距离
-  const rayCount = Math.floor(W / 2); // 光线数量，降低一半提升性能
-
-  // 玩家朝向（鼠标控制）
-  const angleToMouse = Math.atan2(mouse.y - H/2, mouse.x - W/2);
-  
-  // ========== 墙体raycasting ========== 
-  for (let i = 0; i < rayCount; i++) {
-    const rayAngle = angleToMouse - FOV/2 + (FOV * i / rayCount);
-    const rayDirX = Math.cos(rayAngle);
-    const rayDirY = Math.sin(rayAngle);
-    
-    let hitDist = viewDist;
-    let hitWall = null;
-
-    // 对每面墙做射线碰撞检测
-    for (const wall of WALLS) {
-      const t = raycastRect(player.x, player.y, rayDirX, rayDirY, wall);
-      if (t > 0 && t < hitDist) {
-        hitDist = t;
-        hitWall = wall;
-      }
-    }
-
-    // 投影到屏幕
-    if (hitWall) {
-      // 修正鱼眼畸变
-      const perpDist = hitDist * Math.cos(rayAngle - angleToMouse);
-      const wallHeight = Math.min(H, (H * 400) / (perpDist + 1));
-      const wallTop = horizon - wallHeight / 2;
-      
-      // 墙体颜色：根据距离衰减
-      const brightness = Math.max(0.2, 1 - perpDist / viewDist);
-      const r = Math.floor(72 * brightness);
-      const g = Math.floor(79 * brightness);
-      const b = Math.floor(88 * brightness);
-      
-      const x = (i / rayCount) * W;
-      const columnWidth = Math.ceil(W / rayCount) + 1;
-      
-      ctx.fillStyle = `rgb(${r},${g},${b})`;
-      ctx.fillRect(x, wallTop, columnWidth, wallHeight);
-      
-      // 墙体边缘高光
-      ctx.fillStyle = `rgba(255,255,255,${brightness * 0.08})`;
-      ctx.fillRect(x, wallTop, 1, wallHeight);
-    }
+  // 相机抖动沿用原有 shake 参数，换算成世界尺度的轻微位移
+  let shakeX = 0, shakeY = 0;
+  if (shakeT > 0) {
+    shakeX = (Math.random() * 2 - 1) * shakeAmp * 0.18;
+    shakeY = (Math.random() * 2 - 1) * shakeAmp * 0.12;
   }
 
-  // ========== 实体投影：丧尸、子弹、道具 ========== 
-  const entities = [];
-  
-  // 收集所有需要渲染的实体
+  const isMoving = !!(keys['w'] || keys['a'] || keys['s'] || keys['d']);
+
+  // 收集本帧需要渲染的实体（只做画面呈现，判定仍在原来的 2D 逻辑里）
+  const zs = [];
   for (const z of zombies) {
-    if (z.hp > 0) {
-      const dx = z.x - player.x;
-      const dy = z.y - player.y;
-      const dist = Math.hypot(dx, dy);
-      const angle = Math.atan2(dy, dx);
-      entities.push({ type: 'zombie', obj: z, dist, angle, color: z.color });
-    }
+    if (z.hp <= 0) continue;
+    zs.push({ x: z.x, y: z.y, r: z.r, color: z.color, hp: z.hp, hpMax: z.hpMax });
   }
-  
+  const picks = pickups.map(p => ({
+    x: p.x, y: p.y, r: p.r, color: p.color, label: p.label, bob: p.bob,
+  }));
+  const bs = [];
   for (const b of bullets) {
-    if (!b.dead && b.fromPlayer) {
-      const dx = b.x - player.x;
-      const dy = b.y - player.y;
-      const dist = Math.hypot(dx, dy);
-      const angle = Math.atan2(dy, dx);
-      entities.push({ type: 'bullet', obj: b, dist, angle, color: b.color });
-    }
-  }
-  
-  for (const p of pickups) {
-    const dx = p.x - player.x;
-    const dy = p.y - player.y;
-    const dist = Math.hypot(dx, dy);
-    const angle = Math.atan2(dy, dx);
-    entities.push({ type: 'pickup', obj: p, dist, angle, color: p.color });
+    if (!b.dead) bs.push({ x: b.x, y: b.y, vx: b.vx, vy: b.vy, color: b.color, size: b.size });
   }
 
-  // 按距离排序，远的先画
-  entities.sort((a, b) => b.dist - a.dist);
+  // 真正的 3D 场景
+  FPS3D.render({
+    x: player.x,
+    y: player.y,
+    yaw: player.angle,
+    dt,
+    walkT: player.walkT,
+    moving: isMoving,
+    zombies: zs,
+    pickups: picks,
+    bullets: bs,
+    muzzle: muzzleFlashT,
+    shakeX,
+    shakeY,
+  });
 
-  // 渲染实体
-  for (const ent of entities) {
-    const relAngle = ent.angle - angleToMouse;
-    // 视野剔除
-    if (Math.abs(relAngle) > FOV / 2 + 0.3) continue;
-    
-    const perpDist = ent.dist * Math.cos(relAngle);
-    if (perpDist < 10 || perpDist > viewDist) continue;
-    
-    // 屏幕X坐标
-    const screenX = W/2 + (relAngle / FOV) * W;
-    
-    if (ent.type === 'zombie') {
-      const size = Math.min(H * 0.6, (H * 80) / (perpDist + 1));
-      const screenY = horizon - size * 0.3;
-      
-      // 丧尸轮廓
-      ctx.fillStyle = ent.color;
-      ctx.globalAlpha = Math.max(0.4, 1 - perpDist / viewDist);
-      ctx.fillRect(screenX - size/2, screenY, size, size);
-      
-      // 高光
-      ctx.fillStyle = '#fff';
-      ctx.globalAlpha = Math.max(0.2, 0.5 - perpDist / viewDist) * 0.3;
-      ctx.fillRect(screenX - size/4, screenY + size * 0.2, size/2, size * 0.3);
-      ctx.globalAlpha = 1;
-      
-    } else if (ent.type === 'bullet') {
-      const size = Math.max(2, 30 / (perpDist + 1));
-      const screenY = horizon;
-      
-      ctx.fillStyle = ent.color;
-      ctx.globalAlpha = Math.max(0.5, 1 - perpDist / viewDist);
-      ctx.beginPath();
-      ctx.arc(screenX, screenY, size, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.globalAlpha = 1;
-      
-    } else if (ent.type === 'pickup') {
-      const size = Math.min(60, 400 / (perpDist + 1));
-      const screenY = horizon + size * 0.3;
-      const bob = Math.sin(ent.obj.bob) * 8;
-      
-      ctx.fillStyle = ent.color;
-      ctx.globalAlpha = 0.3 + 0.2 * Math.sin(ent.obj.bob * 2);
-      ctx.fillRect(screenX - size/2, screenY - size/2 + bob, size, size);
-      ctx.globalAlpha = 1;
-      
-      // 道具标签
-      ctx.fillStyle = '#fff';
-      ctx.font = 'bold 20px monospace';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(ent.obj.label, screenX, screenY + bob);
-    }
-  }
+  // 2D 叠加层：准星、枪模型、血条、未锁定鼠标提示
+  FPS3D.drawOverlay(ctx, W, H, {
+    weapon: player.weapon,
+    walkT: player.walkT,
+    moving: isMoving,
+    muzzle: muzzleFlashT,
+    hitFlash: hitFlashT,
+    hpEntities: zs,
+    showHint: state === State.PLAYING && !FPS3D.isLocked(),
+  });
 
-  // 受伤闪红
-  if (hitFlashT > 0) {
-    ctx.fillStyle = 'rgba(255,60,60,' + (hitFlashT / 0.15 * 0.35) + ')';
-    ctx.fillRect(0, 0, W, H);
-  }
-
-  // 浮动消息
+  // 浮动消息（屏幕坐标）
   drawScreenOverlays();
-
-  // 第一人称准星：中央十字
-  ctx.strokeStyle = 'rgba(255,255,255,0.8)';
-  ctx.lineWidth = 2;
-  const cx = W / 2, cy = H / 2;
-  ctx.beginPath();
-  ctx.moveTo(cx - 12, cy); ctx.lineTo(cx - 4, cy);
-  ctx.moveTo(cx + 4, cy); ctx.lineTo(cx + 12, cy);
-  ctx.moveTo(cx, cy - 12); ctx.lineTo(cx, cy - 4);
-  ctx.moveTo(cx, cy + 4); ctx.lineTo(cx, cy + 12);
-  ctx.stroke();
-}
-
-// ========== 射线与矩形相交检测 ========== 
-// 返回从 (ox, oy) 沿方向 (dx, dy) 到矩形的距离，无交点返回 -1
-function raycastRect(ox, oy, dx, dy, rect) {
-  let tMin = 0;
-  let tMax = Infinity;
-
-  // X轴
-  if (Math.abs(dx) > 0.0001) {
-    const t1 = (rect.x - ox) / dx;
-    const t2 = (rect.x + rect.w - ox) / dx;
-    tMin = Math.max(tMin, Math.min(t1, t2));
-    tMax = Math.min(tMax, Math.max(t1, t2));
-  } else {
-    if (ox < rect.x || ox > rect.x + rect.w) return -1;
-  }
-
-  // Y轴
-  if (Math.abs(dy) > 0.0001) {
-    const t1 = (rect.y - oy) / dy;
-    const t2 = (rect.y + rect.h - oy) / dy;
-    tMin = Math.max(tMin, Math.min(t1, t2));
-    tMax = Math.min(tMax, Math.max(t1, t2));
-  } else {
-    if (oy < rect.y || oy > rect.y + rect.h) return -1;
-  }
-
-  if (tMax < tMin || tMax < 0) return -1;
-  return tMin > 0 ? tMin : tMax;
 }
 
 // ---------- 工具函数 ----------
@@ -1706,6 +1689,7 @@ document.getElementById('btnRestart').addEventListener('click', () => {
 // 单机结算和暂停菜单共用同一套返回主页逻辑。
 function returnSoloMenu() {
   clearSoloInput();
+  exitLookLock();
   hidePauseOverlay();
   state = State.MENU;
   document.getElementById('endOverlay').classList.add('hidden');
@@ -1716,6 +1700,8 @@ document.getElementById('btnSoloMenu').addEventListener('click', returnSoloMenu)
 document.getElementById('btnResume').addEventListener('click', () => {
   if (pauseMode === 'pvp' && window.pvpResume) window.pvpResume();
   else resumeSolo();
+  // 按钮点击属于用户手势，可以在这里重新锁定鼠标
+  if (viewMode === 'fps') requestLookLock();
 });
 // 暂停返回：单机直接回主页，联机先离开房间再回主页。
 document.getElementById('btnPauseMenu').addEventListener('click', () => {

@@ -60,6 +60,11 @@
       clearLocalInput();
       if (window.closePvpPause) window.closePvpPause();
     }
+    // 离开战斗画面时释放第一人称鼠标锁定并隐藏 3D 画布
+    if (name !== 'game') {
+      if (window.fpsExitLock) window.fpsExitLock();
+      if (window.FPS3D) FPS3D.setActive(false);
+    }
     screen = name;
     for (const key of Object.keys(SCREENS)) SCREENS[key].classList.toggle('gone', key !== name);
     pvpHud.classList.toggle('gone', name !== 'game');
@@ -386,10 +391,22 @@
     inputTimer += dt;
     if (screen === 'game' && !pauseOpen && world && world.phase === 'playing' && inputTimer >= 1 / 30) {
       inputTimer = 0;
-      sendMsg({ type: 'input', seq: ++inputSeq,
+      const fps = window.getViewMode && window.getViewMode() === 'fps';
+      const angle = aimAngle();
+      const msg = {
+        type: 'input', seq: ++inputSeq,
         up: keys.has('KeyW'), down: keys.has('KeyS'), left: keys.has('KeyA'), right: keys.has('KeyD'),
         sprint: keys.has('ShiftLeft') || keys.has('ShiftRight'),
-        fire: firing, reload: reloadQueued, angle: aimAngle() });
+        fire: firing, reload: reloadQueued, angle,
+      };
+      // 第一人称：把 WASD 换算成“相对视角”的世界方向，服务器照常移动
+      if (fps) {
+        const f = (keys.has('KeyW') ? 1 : 0) - (keys.has('KeyS') ? 1 : 0);
+        const s = (keys.has('KeyD') ? 1 : 0) - (keys.has('KeyA') ? 1 : 0);
+        msg.mx = Math.cos(angle) * f - Math.sin(angle) * s;
+        msg.my = Math.sin(angle) * f + Math.cos(angle) * s;
+      }
+      sendMsg(msg);
       reloadQueued = false;
     }
 
@@ -423,8 +440,9 @@
     // 根据视角模式选择渲染方式
     const viewMode = window.getViewMode ? window.getViewMode() : 'topdown';
     if (viewMode === 'fps' && me) {
-      renderGameFPS(me);
+      renderGameFPS(me, dt);
     } else {
+      if (window.FPS3D) FPS3D.setActive(false);
       renderGameTopdown();
     }
   }
@@ -532,166 +550,66 @@
     ctx.stroke();
   }
 
-  // ============ 联机第一人称渲染 ============
-  function renderGameFPS(me) {
-    const horizon = H * 0.5;
-    ctx.fillStyle = '#1a2332';
-    ctx.fillRect(0, 0, W, horizon);
-    ctx.fillStyle = '#0d1218';
-    ctx.fillRect(0, horizon, W, H - horizon);
+  // ============ 联机第一人称渲染：真实透视 3D（与单机共用 FPS3D） ============
+  // 业务说明：把服务器同步的丧尸、对手、道具、子弹交给 FPS3D 渲染成
+  // 真正的第一人称画面，再叠加准星、枪模型与敌人血条。
+  let fpsWalkT = 0;
+  let fpsMuzzleT = 0;
+  let lastAmmoInMag = -1;
 
-    const FOV = Math.PI * 0.75;
-    const viewDist = 800;
-    const rayCount = Math.floor(W / 2);
-    const angleToMouse = Math.atan2(mouse.y - H/2, mouse.x - W/2);
+  function renderGameFPS(me, dt) {
+    const F = window.FPS3D;
+    if (!F || !F.available) { renderGameTopdown(); return; }
+    F.setActive(true);
 
-    // 墙体raycasting
-    for (let i = 0; i < rayCount; i++) {
-      const rayAngle = angleToMouse - FOV/2 + (FOV * i / rayCount);
-      const rayDirX = Math.cos(rayAngle);
-      const rayDirY = Math.sin(rayAngle);
-      let hitDist = viewDist;
-      let hitWall = null;
+    const moving = keys.has('KeyW') || keys.has('KeyA') || keys.has('KeyS') || keys.has('KeyD');
+    fpsWalkT += moving ? dt * 10 : 0;
 
-      for (const wall of GC.WALLS) {
-        const t = raycastRectPvp(me.x, me.y, rayDirX, rayDirY, wall);
-        if (t > 0 && t < hitDist) {
-          hitDist = t;
-          hitWall = wall;
-        }
-      }
-
-      if (hitWall) {
-        const perpDist = hitDist * Math.cos(rayAngle - angleToMouse);
-        const wallHeight = Math.min(H, (H * 400) / (perpDist + 1));
-        const wallTop = horizon - wallHeight / 2;
-        const brightness = Math.max(0.2, 1 - perpDist / viewDist);
-        const r = Math.floor(72 * brightness);
-        const g = Math.floor(79 * brightness);
-        const b = Math.floor(88 * brightness);
-        const x = (i / rayCount) * W;
-        const columnWidth = Math.ceil(W / rayCount) + 1;
-        
-        ctx.fillStyle = `rgb(${r},${g},${b})`;
-        ctx.fillRect(x, wallTop, columnWidth, wallHeight);
-        ctx.fillStyle = `rgba(255,255,255,${brightness * 0.08})`;
-        ctx.fillRect(x, wallTop, 1, wallHeight);
-      }
+    // 弹匣数量下降说明刚开了一枪，用它触发枪口火光
+    if (me.ammoInMag !== lastAmmoInMag) {
+      if (lastAmmoInMag >= 0 && me.ammoInMag < lastAmmoInMag) fpsMuzzleT = 0.06;
+      lastAmmoInMag = me.ammoInMag;
     }
+    if (fpsMuzzleT > 0) fpsMuzzleT = Math.max(0, fpsMuzzleT - dt);
 
-    // 实体投影
-    const entities = [];
+    const zombies = [];
     for (const z of renderZombies.values()) {
-      const dx = z.x - me.x, dy = z.y - me.y;
-      const dist = Math.hypot(dx, dy);
-      const angle = Math.atan2(dy, dx);
-      entities.push({ type: 'zombie', obj: z, dist, angle, color: z.color });
+      if (z.hp !== undefined && z.hp <= 0) continue;
+      zombies.push({ x: z.x, y: z.y, r: z.r, color: z.color, hp: z.hp, hpMax: z.hpMax });
     }
-    for (const b of renderBullets.values()) {
-      const dx = b.x - me.x, dy = b.y - me.y;
-      const dist = Math.hypot(dx, dy);
-      const angle = Math.atan2(dy, dx);
-      entities.push({ type: 'bullet', obj: b, dist, angle, color: b.color });
-    }
+    const picks = [];
     for (const p of renderPickups.values()) {
-      const dx = p.x - me.x, dy = p.y - me.y;
-      const dist = Math.hypot(dx, dy);
-      const angle = Math.atan2(dy, dx);
-      entities.push({ type: 'pickup', obj: p, dist, angle, color: p.color });
+      picks.push({ x: p.x, y: p.y, r: p.r, color: p.color, label: p.label, bob: p.bob });
     }
-    // 其他玩家
+    const bullets = [];
+    for (const b of renderBullets.values()) {
+      bullets.push({ x: b.x, y: b.y, vx: b.vx, vy: b.vy, color: b.color, size: b.size });
+    }
+    const foes = [];
     for (const p of renderPlayers.values()) {
-      if (p.id === myId) continue;
-      const dx = p.x - me.x, dy = p.y - me.y;
-      const dist = Math.hypot(dx, dy);
-      const angle = Math.atan2(dy, dx);
-      entities.push({ type: 'player', obj: p, dist, angle, color: '#ff7b72' });
+      if (p.id === myId || p.hp <= 0) continue;
+      foes.push({
+        x: p.x, y: p.y, r: p.r, hp: p.hp, hpMax: p.hpMax,
+        barColor: '#ff7b72', name: p.name, enemy: true, height: (p.r || 16) * 3.4,
+      });
     }
 
-    entities.sort((a, b) => b.dist - a.dist);
+    F.render({
+      x: me.x, y: me.y, yaw: aimAngle(), dt,
+      walkT: fpsWalkT, moving,
+      zombies, players: foes, pickups: picks, bullets,
+      muzzle: fpsMuzzleT,
+    });
 
-    for (const ent of entities) {
-      const relAngle = ent.angle - angleToMouse;
-      if (Math.abs(relAngle) > FOV / 2 + 0.3) continue;
-      const perpDist = ent.dist * Math.cos(relAngle);
-      if (perpDist < 10 || perpDist > viewDist) continue;
-      const screenX = W/2 + (relAngle / FOV) * W;
-
-      if (ent.type === 'zombie') {
-        const size = Math.min(H * 0.6, (H * 80) / (perpDist + 1));
-        const screenY = horizon - size * 0.3;
-        ctx.fillStyle = ent.color;
-        ctx.globalAlpha = Math.max(0.4, 1 - perpDist / viewDist);
-        ctx.fillRect(screenX - size/2, screenY, size, size);
-        ctx.fillStyle = '#fff';
-        ctx.globalAlpha = Math.max(0.2, 0.5 - perpDist / viewDist) * 0.3;
-        ctx.fillRect(screenX - size/4, screenY + size * 0.2, size/2, size * 0.3);
-        ctx.globalAlpha = 1;
-      } else if (ent.type === 'bullet') {
-        const size = Math.max(2, 30 / (perpDist + 1));
-        ctx.fillStyle = ent.color;
-        ctx.globalAlpha = Math.max(0.5, 1 - perpDist / viewDist);
-        ctx.beginPath();
-        ctx.arc(screenX, horizon, size, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.globalAlpha = 1;
-      } else if (ent.type === 'pickup') {
-        const size = Math.min(60, 400 / (perpDist + 1));
-        const screenY = horizon + size * 0.3;
-        const bob = Math.sin(ent.obj.bob) * 8;
-        ctx.fillStyle = ent.color;
-        ctx.globalAlpha = 0.3 + 0.2 * Math.sin(ent.obj.bob * 2);
-        ctx.fillRect(screenX - size/2, screenY - size/2 + bob, size, size);
-        ctx.globalAlpha = 1;
-        ctx.fillStyle = '#fff';
-        ctx.font = 'bold 20px monospace';
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.fillText(ent.obj.label, screenX, screenY + bob);
-      } else if (ent.type === 'player') {
-        const size = Math.min(H * 0.5, (H * 70) / (perpDist + 1));
-        const screenY = horizon - size * 0.3;
-        ctx.fillStyle = ent.color;
-        ctx.globalAlpha = Math.max(0.5, 1 - perpDist / viewDist);
-        ctx.fillRect(screenX - size/2, screenY, size, size);
-        ctx.fillStyle = '#fff';
-        ctx.globalAlpha = Math.max(0.3, 0.6 - perpDist / viewDist) * 0.4;
-        ctx.fillRect(screenX - size/3, screenY + size * 0.15, size * 0.66, size * 0.4);
-        ctx.globalAlpha = 1;
-      }
-    }
-
-    // 第一人称准星
-    ctx.strokeStyle = 'rgba(255,255,255,0.8)';
-    ctx.lineWidth = 2;
-    const cx = W / 2, cy = H / 2;
-    ctx.beginPath();
-    ctx.moveTo(cx - 12, cy); ctx.lineTo(cx - 4, cy);
-    ctx.moveTo(cx + 4, cy); ctx.lineTo(cx + 12, cy);
-    ctx.moveTo(cx, cy - 12); ctx.lineTo(cx, cy - 4);
-    ctx.moveTo(cx, cy + 4); ctx.lineTo(cx, cy + 12);
-    ctx.stroke();
-  }
-
-  // 射线与矩形相交（联机版）
-  function raycastRectPvp(ox, oy, dx, dy, rect) {
-    let tMin = 0, tMax = Infinity;
-    if (Math.abs(dx) > 0.0001) {
-      const t1 = (rect.x - ox) / dx, t2 = (rect.x + rect.w - ox) / dx;
-      tMin = Math.max(tMin, Math.min(t1, t2));
-      tMax = Math.min(tMax, Math.max(t1, t2));
-    } else {
-      if (ox < rect.x || ox > rect.x + rect.w) return -1;
-    }
-    if (Math.abs(dy) > 0.0001) {
-      const t1 = (rect.y - oy) / dy, t2 = (rect.y + rect.h - oy) / dy;
-      tMin = Math.max(tMin, Math.min(t1, t2));
-      tMax = Math.min(tMax, Math.max(t1, t2));
-    } else {
-      if (oy < rect.y || oy > rect.y + rect.h) return -1;
-    }
-    if (tMax < tMin || tMax < 0) return -1;
-    return tMin > 0 ? tMin : tMax;
+    F.drawOverlay(ctx, W, H, {
+      weapon: me.weapon,
+      walkT: fpsWalkT,
+      moving,
+      muzzle: fpsMuzzleT,
+      hitFlash: 0,
+      hpEntities: zombies.concat(foes),
+      showHint: !pauseOpen && !F.isLocked(),
+    });
   }
 
   // ---------- 材料倒计时：分别显示三种原始材料的剩余秒数 ----------
@@ -730,10 +648,13 @@
     $('pvpWave').textContent = 'WAVE ' + world.wave;
   }
 
-  // ---------- 瞄准角度：鼠标屏幕坐标换算到世界坐标 ----------
+  // ---------- 瞄准角度：第一人称用视角朝向，上帝视角用鼠标世界坐标 ----------
   function aimAngle() {
     const me = renderPlayers.get(myId);
     if (!me) return 0;
+    if (window.getViewMode && window.getViewMode() === 'fps' && window.FPS3D && FPS3D.isLocked()) {
+      return FPS3D.getYaw();
+    }
     return Math.atan2(mouse.y + pvpCamera.y - me.y, mouse.x + pvpCamera.x - me.x);
   }
 
@@ -754,10 +675,14 @@
           up:false, down:false, left:false, right:false,
           sprint:false, fire:false, reload:false, angle:aimAngle() });
       }
+      // 打开菜单时释放鼠标锁定，避免视角继续乱转
+      if (window.fpsExitLock) window.fpsExitLock();
       if (window.openPvpPause) window.openPvpPause();
     } else {
       if (window.closePvpPause) window.closePvpPause();
       canvas.focus({ preventScroll:true });
+      // 继续战斗时重新锁定鼠标，回到常规第一人称操作
+      if (window.getViewMode && window.getViewMode() === 'fps' && window.fpsRequestLock) window.fpsRequestLock();
     }
   }
   window.pvpEscape = () => {
@@ -768,10 +693,22 @@
   window.pvpResume = () => setPause(false);
   window.pvpExitToMenu = () => {
     if (screen !== 'game') return;
+    if (window.fpsExitLock) window.fpsExitLock();
     clearLocalInput();
     sendMsg({ type: 'leave_room' });
     backToMenu();
   };
+
+  // ---------- 供单机页面使用的联机状态接口 ----------
+  // 指针锁定丢失时，联机战斗需要打开本地战术菜单（比赛本身继续）。
+  window.pvpHandlePointerUnlock = () => {
+    if (screen !== 'game') return false;
+    if (!pauseOpen) setPause(true);
+    return true;
+  };
+  window.pvpInGame = () => screen === 'game' && !pauseOpen;
+  // 进入第一人称时以当前瞄准方向作为初始视角
+  window.fpsSeedProvider = () => (screen === 'game' ? aimAngle() : null);
 
   // ---------- 键鼠监听：只记录操作，发送在主循环节流 ----------
   canvas.addEventListener('mousemove', e => {

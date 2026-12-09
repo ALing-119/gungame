@@ -286,8 +286,14 @@ function makeWallPattern(ctx) {
       for (const type of COMPONENT_ORDER) p.weaponLeft[type] = Math.max(0, p.weaponLeft[type] - dt);
       if (this.refreshWeapon(p)) this.emit('weapon', { playerId: p.id });
       const input = p.input;
+      // 移动输入：上帝视角用四方向按键；第一人称客户端会额外发送
+      // 相对视角换算后的世界方向 mx/my，这里优先使用它。
       let dx = Number(input.right) - Number(input.left);
       let dy = Number(input.down) - Number(input.up);
+      if (typeof input.mx === 'number' && typeof input.my === 'number') {
+        dx = input.mx;
+        dy = input.my;
+      }
       const len = Math.hypot(dx, dy) || 1;
       dx /= len; dy /= len;
       const step = p.speed * (input.sprint ? p.sprintMul : 1) * dt;
